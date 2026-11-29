@@ -2,6 +2,8 @@
 
 Tài liệu này tóm tắt toàn bộ ngữ cảnh dự án, cách chuyển sang máy mới, cách khôi phục phiên chạy trên Google Colab, và **quy trình đọc kết quả để làm tiếp Giai đoạn 4–5** theo đúng `PLAN.md`.
 
+**Việc cần làm tiếp theo theo kết quả đã tải về:** xem [mục 6](#6-việc-cần-làm-tiếp-theo--cập-nhật-29112026). Mục này cập nhật trạng thái thực tế trong `colab_output/`; các phần trước giữ lại hướng dẫn và bối cảnh cũ.
+
 ---
 
 ## 1. Chuyển dự án sang máy mới (Setup nhanh)
@@ -133,3 +135,70 @@ Nếu một kịch bản đang chạy dở (ví dụ `dev-B1-s0` dừng ở epoc
 ### Prompt gợi ý khi mở trợ lý AI trên máy mới
 Khi chuyển sang máy mới và đã chép thư mục `reports/` từ Colab về, bạn chỉ cần nhắn câu sau để AI nắm lại toàn bộ mạch việc ngay lập tức:
 > *"Hãy đọc `PLAN.md`, `note.md`, `docs/research/assignment-roadmap.md` và các kết quả thực tế trong `reports/eval-B0-s0/`, `reports/eval-B1-s0/`, `reports/eval-B0E-s0/`. Phân tích giúp tôi kết quả Cổng D2, xác nhận kịch bản đang xảy ra và đề xuất thiết kế chi tiết để bắt đầu code bước chẩn đoán Giai đoạn 4 (Cổng D3)."*
+
+---
+
+## 6. Việc cần làm tiếp theo — cập nhật 29/11/2026
+
+**Ưu tiên hiện tại: hoàn tất và kiểm chứng baseline ở cổng D2, sau đó mới chốt nền để làm chẩn đoán D3. Chưa đủ căn cứ chọn H-A hay H-F.**
+
+### 6.1. Trạng thái thực tế từ `colab_output/`
+
+Đây là trạng thái của bản kết quả đã tải về, cần đối chiếu với Google Drive nếu đã chạy thêm:
+
+| Hạng mục | Trạng thái / kết quả |
+|---|---|
+| `dev-B0-s0` và `dev-B1-s0` | Đủ 100 epoch, có `best.pt`, telemetry báo `finite_metrics: true` |
+| `dev-B0E-s0` | `results.csv` mới có 23/100 epoch; có `last.pt`, chưa có báo cáo `eval-B0E-s0` |
+| AP_small B0 → B1, thang 0–100 | 18,07 → 18,28; chỉ tăng khoảng **0,21 điểm AP** |
+| AR_small B0 → B1, thang 0–100 | 31,17 → 32,43 |
+| FN_small_rate B0 → B1 | 34,38% → 28,75% ở ngưỡng đánh giá hiện tại |
+| FP/ảnh B0 → B1 | 1,75 → 1,88 ở ngưỡng đánh giá hiện tại |
+| Peak VRAM allocated B0 → B1 | 3.839 → 7.885 MB, khoảng gấp đôi |
+| Review nhóm validation | `groups_val.json` có 0/1.200 ảnh được đánh dấu đã duyệt |
+
+Nguồn: `colab_output/reports/eval-B0-s0/metrics.csv`, `colab_output/reports/eval-B1-s0/metrics.csv` và các file trong `colab_output/runs/detect/`.
+
+**Diễn giải tạm thời:** P2 giảm bỏ sót tại ngưỡng đang xét nhưng lợi ích AP_small còn nhỏ, FP tăng và tốn thêm VRAM. Learning curve mAP50–95 cuối của B0/B1 tương đối phẳng; chưa có lý do rõ để tăng số epoch ngay. Telemetry B1 chỉ ghi phiên resume 68 epoch, nên `total_training_seconds` của file này chưa đại diện đủ cả 100 epoch; không dùng nó để kết luận B1 train nhanh hơn B0.
+
+### 6.2. Làm ngay: resume B0-Enhanced trên Colab
+
+- [ ] Kiểm tra trên Drive run đã hoàn tất hay chưa. Nếu vẫn dở, dùng `last.pt` của đúng run `dev-B0E-s0` để resume.
+- [ ] Mount Drive, cài môi trường và khôi phục tập development raw theo notebook.
+- [ ] Chạy phần tạo dữ liệu **Gray World + CLAHE** và `configs/data_dev_clahe.yaml` trong ô B0-Enhanced. Khi khôi phục phiên mới, chỉ chạy phần chuẩn bị dữ liệu trước lệnh train; giữ nguyên recipe 100 epoch, batch 16, input 640, seed 0.
+- [ ] Khi dữ liệu Enhanced đã sẵn sàng, chạy trong ô notebook; `PERSISTENT_RUNS` và `PERSISTENT_REPORTS` phải được khởi tạo bởi ô setup:
+
+```python
+!python train.py --resume "{PERSISTENT_RUNS}/dev-B0E-s0/weights/last.pt" --device 0
+
+!python eval.py --data configs/data_dev_clahe.yaml --weights "{PERSISTENT_RUNS}/dev-B0E-s0/weights/best.pt" --groups "{PERSISTENT_REPORTS}/audit-dev/groups_val.json" --allow-pixel-modified-groups --output "{PERSISTENT_REPORTS}/eval-B0E-s0" --device 0
+```
+
+- [ ] Tải kết quả mới về: `reports/eval-B0E-s0/`, `results.csv`, `training_telemetry.json`, `experiment.json` và `weights/best.pt`.
+
+### 6.3. Làm song song khi chờ GPU: duyệt dữ liệu và nhóm ảnh
+
+- [ ] Xem mẫu trong `colab_output/reports/audit-dev/review_sample.csv`, kiểm tra nhóm severity/clutter và dấu hiệu thiếu nhãn. Chỉ đặt `reviewed: true` cho ảnh đã thực sự được duyệt; ghi lại thay đổi và chấm lại các nhóm sau khi cập nhật.
+- [ ] Kiểm tra các cặp gần trùng trong `duplicates.json` và các ảnh nhãn rỗng; ghi quyết định giữ/nhóm/loại cùng lý do. Nếu phát hiện leakage cần đổi train split, tạo phiên bản mới và chạy lại các baseline liên quan trên cùng dữ liệu.
+- [ ] Xem mẫu khoảng 50 FP mới của B1 so với B0 để phân biệt báo nhầm thật và khả năng nhãn thiếu.
+- [ ] Hoàn thiện `reports/problem_statement.md`: lỗi mục tiêu, AP_small là metric chính, metric phụ, đối chứng và giới hạn compute. Đây là đầu ra cần làm, chưa được tạo bởi lần cập nhật này.
+
+**Lưu ý khi diễn giải:** validation chỉ có 160 GT nhỏ; nhóm Clear có 12, Moderate có 14, Severe có 134. Nhóm đang được gán Severe có FN_small_rate thấp hơn Clear, nên số liệu hiện tại chưa hỗ trợ kết luận “ảnh suy giảm nặng làm assignment thất bại”. Các nhóm còn là nhãn đề xuất tự động, cần duyệt và kiểm soát size/lớp trước khi dùng để chọn hướng nghiên cứu.
+
+### 6.4. Tiếp theo: bổ sung seed và chốt cổng D2
+
+- [ ] Chạy thêm **B0-Raw và B1-Raw ở seed 1, 2**: tổng cộng bốn lượt train mới, cùng split, recipe, batch và lịch 100 epoch với seed 0. Đặt tên riêng `dev-B0-s1`, `dev-B0-s2`, `dev-B1-s1`, `dev-B1-s2` để giữ lại kết quả cũ.
+- [ ] Eval từng checkpoint `best.pt` trên cùng validation; lưu báo cáo riêng theo run/seed. Giữ test chưa dùng cho lựa chọn mô hình.
+- [ ] So mean ± std và chênh lệch cùng seed của AP_small, AR_small, FN_small_rate, AP tổng và từng lớp.
+- [ ] So FROC tại **cùng recall_small**, không quyết định đánh đổi FP chỉ bằng một ngưỡng confidence cố định.
+- [ ] Tổng hợp cả B0-Enhanced, xác minh learning curves và ngân sách GPU; ghi quyết định giữ B0 hay P2 cùng bằng chứng. Chênh lệch seed 0 hiện thuộc kịch bản 5 ở mục 4.2: chưa chốt P2.
+
+### 6.5. Sau khi chốt nền: chẩn đoán D3 rồi mới làm prototype
+
+- [ ] Dùng checkpoint cố định của nền đã chọn; tạo A/B cùng hình học và GT, A là raw, B thay đổi blur/contrast/color cast có kiểm soát.
+- [ ] Viết dense prediction / assignment logger; kiểm tra **A=B**, trạng thái BatchNorm và khả năng tái hiện assignment gốc trước khi diễn giải churn.
+- [ ] Đo positive count, unassigned GT rate, chất lượng positive và assignment churn; kiểm soát size, lớp, confidence, candidate hình học và phân biệt lỗi trước/sau NMS.
+- [ ] Chỉ đi tiếp H-A khi chẩn đoán có tín hiệu liên quan lỗi thật; nếu H-A yếu, chỉ mở H-F khi có bằng chứng phù hợp về P2/clutter. Ghi decision note trước prototype.
+- [ ] Nếu chọn H-A, triển khai E3 → E5 → E6 và các đối chứng E4/E7 theo `PLAN.md`; nếu chọn B0, đổi nền các đối chứng đồng nhất sang B0.
+
+**Thứ tự hành động:** resume B0-Enhanced + duyệt dữ liệu → thêm seed B0/B1 → chốt nền và D2 → logger D3 → một prototype có đối chứng khi có bằng chứng.
