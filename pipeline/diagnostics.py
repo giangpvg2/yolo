@@ -184,20 +184,19 @@ def extract_dense_assignment(model, loss_fn, device, image_bgr, boxes, imgsz=640
             mask_gt,
         )
 
-    fg = fg_mask[0].bool().cpu().tolist()
-    gt_idx_per_anchor = target_gt_idx[0].cpu().tolist()
-    cls_probs_cpu = cls_probs.cpu().tolist()
-    pred_boxes_cpu = pred_bboxes_px.cpu().tolist()
+    fg_indices = torch.nonzero(fg_mask[0].bool(), as_tuple=False).squeeze(1)
+    fg_list = fg_indices.cpu().tolist()
+    gt_idx_list = target_gt_idx[0, fg_indices].cpu().tolist()
+    fg_probs_list = cls_probs[fg_indices].cpu().tolist()
+    fg_boxes_list = pred_bboxes_px[fg_indices].cpu().tolist()
 
     per_gt = [{"positives": {}, "cls_scores": [], "ious": []} for _ in norm_boxes]
-    for anchor_i, is_fg in enumerate(fg):
-        if not is_fg:
-            continue
-        g_idx = int(gt_idx_per_anchor[anchor_i])
+    for anchor_i, g_idx_raw, probs_row, pred_box in zip(fg_list, gt_idx_list, fg_probs_list, fg_boxes_list):
+        g_idx = int(g_idx_raw)
         cls_id = int(norm_boxes[g_idx][0])
-        coord = coords[anchor_i]
-        score = float(cls_probs_cpu[anchor_i][cls_id])
-        iou = float(_box_iou_xyxy(pred_boxes_cpu[anchor_i], gt_xyxy[g_idx]))
+        coord = coords[int(anchor_i)]
+        score = float(probs_row[cls_id])
+        iou = float(_box_iou_xyxy(pred_box, gt_xyxy[g_idx]))
         per_gt[g_idx]["positives"][coord] = {"score": score, "iou": iou}
         per_gt[g_idx]["cls_scores"].append(score)
         per_gt[g_idx]["ious"].append(iou)
@@ -279,26 +278,22 @@ def run_ab_assignment_diagnostic(
 
     _, model, loss_fn, target_device = load_loss_and_model(weights, device=device)
 
-    cached_a = {}
+    all_rows = []
+    rows_by_preset = {preset: [] for preset in presets}
     for record in records:
         img_a = cv2.imread(str(record["path"]))
         if img_a is None:
             raise ValueError(f"Unreadable image: {record['path']}")
-        cached_a[record["id"]] = (
-            img_a,
-            extract_dense_assignment(model, loss_fn, target_device, img_a, record["boxes"], imgsz=imgsz),
-        )
+        res_a = extract_dense_assignment(model, loss_fn, target_device, img_a, record["boxes"], imgsz=imgsz)
+        scale = min(imgsz / record["height"], imgsz / record["width"])
 
-    all_rows = []
-    summary_by_preset = {}
-    for preset in presets:
-        preset_rows = []
-        for record in records:
-            img_a, res_a = cached_a[record["id"]]
+        for preset in presets:
             img_b = apply_degradation(img_a, preset)
-            res_b = extract_dense_assignment(model, loss_fn, target_device, img_b, record["boxes"], imgsz=imgsz)
-
-            scale = min(imgsz / record["height"], imgsz / record["width"])
+            res_b = (
+                res_a
+                if preset == "identity"
+                else extract_dense_assignment(model, loss_fn, target_device, img_b, record["boxes"], imgsz=imgsz)
+            )
             for g_idx, ((cls_id, _, _, bw, bh), gt_a, gt_b) in enumerate(
                 zip(record["boxes"], res_a["gt_assignments"], res_b["gt_assignments"])
             ):
@@ -318,9 +313,12 @@ def run_ab_assignment_diagnostic(
                     "resized_size": size_bucket_resized(area_res),
                     **pair_stats,
                 }
-                preset_rows.append(row)
+                rows_by_preset[preset].append(row)
                 all_rows.append(row)
 
+    summary_by_preset = {}
+    for preset in presets:
+        preset_rows = rows_by_preset[preset]
         by_coco = defaultdict(list)
         by_resized = defaultdict(list)
         for row in preset_rows:
