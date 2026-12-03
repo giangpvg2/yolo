@@ -165,4 +165,4 @@ Nếu chưa chốt hướng, đọc **R01 → R28 → R29 → R26 → R44 → R4
 - Chọn distillation: R49, R50, R55, R77; sau đó xem nhãn nhiễu ở R36–R37.
 - Tiếp tục bài dưới nước: R08–R10, R62–R72, và giữ baseline raw images.
 
-Các phương án nghiên cứu, độ khó, đối chứng và kế hoạch thí nghiệm nằm trong [research-options.md](research-options.md). Dữ liệu trích mục có cấu trúc nằm trong [sources.json](sources.json).
+Kế hoạch thử nghiệm hướng B hiện tại nằm trong [PLAN.md](../../PLAN.md). Dữ liệu trích mục có cấu trúc nằm trong [sources.json](sources.json).

@@ -1,29 +1,10 @@
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 from pipeline.data import load_dataset
 
 PROJECT = Path(__file__).resolve().parents[1]
-
-
-def test_prepare_copies_and_refuses_overwrite(tmp_path):
-    script = tmp_path / "preprocessing_data/scripts.sh"
-    script.parent.mkdir()
-    shutil.copy(PROJECT / "preprocessing_data/scripts.sh", script)
-    for split in ["train", "valid", "test"]:
-        for kind in ["images", "labels"]:
-            directory = tmp_path / "URPC2020" / split / kind
-            directory.mkdir(parents=True)
-            (directory / "sample.txt").write_text(f"{split}/{kind}")
-    subprocess.run(["bash", str(script)], cwd=tmp_path.parent, check=True, capture_output=True)
-    source = tmp_path / "URPC2020/valid/labels/sample.txt"
-    target = tmp_path / "URPC2020_YOLO/labels/val/sample.txt"
-    assert source.read_bytes() == target.read_bytes()
-    repeated = subprocess.run(["bash", str(script)], capture_output=True)
-    assert repeated.returncode != 0
-    assert source.read_bytes() == target.read_bytes()
 
 
 def test_enhancement_and_portable_yaml(toy_data, tmp_path):

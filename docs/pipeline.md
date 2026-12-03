@@ -2,9 +2,9 @@
 
 ## Phạm vi
 
-Triển khai phần nền dùng chung của lộ trình: B0-Raw, B0-Enhanced,
-B1-Raw, COCO evaluation và dataset audit. Chưa triển khai wavelet,
-assignment hai view hoặc M1–M4; chưa có kết quả xác nhận giả thuyết.
+Phần nền dùng chung cho hướng B: B0-Raw, B0-Enhanced, B1-Raw, COCO evaluation,
+dataset audit và review FP. Ba baseline và screening D3 đã chạy; module truyền
+P2 → P3 của hướng B chưa triển khai. Xem [kế hoạch hiện tại](../PLAN.md).
 
 ## Thiết kế
 
@@ -51,7 +51,8 @@ giữ nguyên tọa độ và báo `border_rounding_boxes` trong audit.
 2. COCO và đếm lỗi (P0): kiểm thử perfect/empty/duplicate/wrong-class cases.
 3. Audit (P0): xuất object CSV, image manifest, group JSON và báo cáo Markdown.
 4. Kiểm tra tích hợp trên dữ liệu giả (P0): train CPU ngắn, predict, eval, audit.
-5. Chạy thật trên URPC/DUO và GPU (chưa thực hiện): cần dữ liệu và tài nguyên.
+5. Đã chạy ba baseline URPC2020 trên GPU và screening D3; xem
+   [báo cáo D3](research/d3-screening.md). Chưa có kết quả module B.
 
 Hash chính xác và dHash chỉ phát hiện một phần ảnh trùng; không chứng minh
 độc lập nguồn cảnh quay. Audit không tự thay nhãn, chia lại split hoặc quyết

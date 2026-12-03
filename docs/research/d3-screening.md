@@ -1,5 +1,9 @@
 # D3 screening — 2026-12-03
 
+> Báo cáo lịch sử trước khi chọn thử hướng B. Kế hoạch hiện tại: [PLAN.md](../../PLAN.md).
+> Code/notebook H-A/Haar đã được dọn khỏi workspace; bản tái lập đầy đủ nằm ở Git commit `4c9bb7a`.
+> Các phép đo và giới hạn dưới đây được giữ nguyên.
+
 **Quyết định: pending; chưa đủ bằng chứng để chốt module H-F hoặc H-A.**
 
 Kết quả được chạy trên validation với checkpoint B1 seed 0 đã train, không train lại detector. Đầu ra đầy đủ ở `reports/diagnostics/d3-verified/` (được Git ignore).
