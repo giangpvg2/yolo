@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from pipeline.data import write_json
-from pipeline.evaluation import box_iou, count_errors
+from pipeline.evaluation import box_iou, count_errors, evaluation_groups, validate_predictions
 
 DEGRADATION_PRESETS = {
     "identity": {},
@@ -149,14 +149,23 @@ def extract_dense_assignment(model, loss_fn, device, image_bgr, boxes, imgsz=640
 
     with torch.no_grad():
         raw_out = model(tensor)
-        preds = loss_fn.parse_output(raw_out)
-        pred_distri = preds["boxes"].permute(0, 2, 1).contiguous()
-        pred_scores = preds["scores"].permute(0, 2, 1).contiguous()
-        anchor_points, stride_tensor = make_anchors(preds["feats"], loss_fn.stride, 0.5)
+        # 8.3.232 returns a list of raw head maps; newer releases return a dict.
+        preds = raw_out[1] if isinstance(raw_out, tuple) else raw_out
+        if isinstance(preds, dict):
+            feats = preds["feats"]
+            distributions, scores = preds["boxes"], preds["scores"]
+        else:
+            feats = preds
+            distributions, scores = torch.cat(
+                [feat.view(feat.shape[0], loss_fn.no, -1) for feat in feats], 2
+            ).split((loss_fn.reg_max * 4, loss_fn.nc), 1)
+        pred_distri = distributions.permute(0, 2, 1).contiguous()
+        pred_scores = scores.permute(0, 2, 1).contiguous()
+        anchor_points, stride_tensor = make_anchors(feats, loss_fn.stride, 0.5)
         pred_bboxes_stride = loss_fn.bbox_decode(anchor_points, pred_distri)
         pred_bboxes_px = (pred_bboxes_stride * stride_tensor)[0]  # (num_anchors, 4) in imgsz coords
         cls_probs = pred_scores.sigmoid()[0]  # (num_anchors, nc)
-        coords = _anchor_coordinates(preds["feats"])
+        coords = _anchor_coordinates(feats)
 
         if not norm_boxes:
             return {"gt_assignments": [], "num_anchors": len(coords)}
@@ -270,6 +279,10 @@ def run_ab_assignment_diagnostic(
 ):
     """Measure dense TaskAlignedAssigner stability between raw view A and degraded view B."""
     output_dir = Path(output_dir)
+    if max_images is not None and max_images <= 0:
+        raise ValueError("max_images must be positive")
+    if not presets or any(preset not in DEGRADATION_PRESETS for preset in presets):
+        raise ValueError("Select at least one valid degradation preset")
     output_dir.mkdir(parents=True, exist_ok=True)
     records = [r for r in dataset.records if r["boxes"]]
     if max_images is not None and max_images < len(records):
@@ -289,11 +302,9 @@ def run_ab_assignment_diagnostic(
 
         for preset in presets:
             img_b = apply_degradation(img_a, preset)
-            res_b = (
-                res_a
-                if preset == "identity"
-                else extract_dense_assignment(model, loss_fn, target_device, img_b, record["boxes"], imgsz=imgsz)
-            )
+            res_b = extract_dense_assignment(model, loss_fn, target_device, img_b, record["boxes"], imgsz=imgsz)
+            if preset == "identity" and res_a != res_b:
+                raise RuntimeError("Independent A=B forwards produced different assignments or scores")
             for g_idx, ((cls_id, _, _, bw, bh), gt_a, gt_b) in enumerate(
                 zip(record["boxes"], res_a["gt_assignments"], res_b["gt_assignments"])
             ):
@@ -346,6 +357,10 @@ def run_ab_assignment_diagnostic(
         "split": dataset.split,
         "images_evaluated": len(records),
         "imgsz": imgsz,
+        "seed": seed,
+        "dataset_fingerprint": dataset.fingerprint(),
+        "model_mode": "eval; frozen BatchNorm; no gradients; FP32",
+        "identity_control": "independent forward; exact assignment and score comparison",
         "presets": summary_by_preset,
     }
     write_json(output_dir / "ab_assignment_summary.json", report)
@@ -368,6 +383,11 @@ def extract_new_fp_samples(
     images_dir = output_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     truth = dataset.coco()
+    validate_predictions(preds_b0, truth)
+    validate_predictions(preds_b1, truth)
+    evaluation_groups(dataset, groups)
+    if not 0 <= confidence <= 1 or not 0 < match_iou <= 1 or sample_count < 0:
+        raise ValueError("Invalid confidence, match_iou, or sample_count")
 
     err_b0 = {row["image_id"]: row for row in count_errors(truth, preds_b0, confidence, match_iou)}
     err_b1 = {row["image_id"]: row for row in count_errors(truth, preds_b1, confidence, match_iou)}
@@ -394,11 +414,12 @@ def extract_new_fp_samples(
             continue
         all_b1_fps += 1
         img_id = pred["image_id"]
-        same_as_b0 = any(
-            other["category_id"] == pred["category_id"] and box_iou(other["bbox"], pred["bbox"]) >= match_iou
-            for other in b0_fps_by_img[img_id]
-        )
-        if same_as_b0:
+        candidates = [(box_iou(other["bbox"], pred["bbox"]), other_idx)
+                      for other_idx, other in enumerate(b0_fps_by_img[img_id])
+                      if other["category_id"] == pred["category_id"]]
+        overlap, other_idx = max(candidates, default=(-1, -1))
+        if overlap >= match_iou:
+            b0_fps_by_img[img_id].pop(other_idx)
             continue
         rec = record_by_id[img_id]
         g_info = group_map.get(rec["file_name"], {})
@@ -438,7 +459,7 @@ def extract_new_fp_samples(
         rec = record_by_id[item["image_id"]]
         img = cv2.imread(str(rec["path"]))
         if img is None:
-            continue
+            raise ValueError(f"Unreadable image: {rec['path']}")
         vis = img.copy()
         for ann in gt_by_img[item["image_id"]]:
             gx, gy, gw, gh = [int(round(v)) for v in ann["bbox"]]
@@ -458,7 +479,8 @@ def extract_new_fp_samples(
         crop_resized = cv2.resize(crop, (h, h), interpolation=cv2.INTER_NEAREST) if crop.size else vis
         combined = np.hstack([vis, crop_resized])
         out_img = images_dir / f"fp_{rank:03d}_{Path(rec['file_name']).stem}_{item['class_name']}.jpg"
-        cv2.imwrite(str(out_img), combined)
+        if not cv2.imwrite(str(out_img), combined):
+            raise OSError(f"Could not write review image: {out_img}")
         item["review_image"] = out_img.name
         item["manual_verdict"] = ""  # Fill with: clutter_noise | missing_gt | class_confusion | localization
 
@@ -473,6 +495,12 @@ def extract_new_fp_samples(
             writer.writerows(sampled)
 
     summary = {
+        "dataset_fingerprint": dataset.fingerprint(),
+        "split": dataset.split,
+        "confidence": confidence,
+        "match_iou": match_iou,
+        "seed": seed,
+        "group_labels": "proposed unless manually reviewed in manifest",
         "total_b1_fps": all_b1_fps,
         "new_b1_fps_count": len(new_fps),
         "sampled_count": len(sampled),
