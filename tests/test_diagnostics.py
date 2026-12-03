@@ -83,3 +83,95 @@ def test_extract_new_fp_samples_filters_out_b0_fps(dataset, perfect_predictions,
     assert summary["new_fp_small_count"] == 1
     assert (out_dir / "fp_review_sample.csv").is_file()
     assert len(list((out_dir / "images").glob("*.jpg"))) == 1
+
+
+def test_identity_control_repeats_forward_instead_of_reusing_a(dataset, tmp_path, monkeypatch):
+    import pipeline.diagnostics as diagnostics
+
+    calls = []
+    monkeypatch.setattr(diagnostics, "load_loss_and_model", lambda *a, **kw: (None, None, None, None))
+
+    def extract(*args, **kwargs):
+        calls.append(1)
+        return {"gt_assignments": [{"positives": {}, "cls_scores": [], "ious": []}], "num_anchors": 1}
+
+    monkeypatch.setattr(diagnostics, "extract_dense_assignment", extract)
+    run_ab_assignment_diagnostic(dataset, "unused.pt", tmp_path, presets=("identity",))
+    assert len(calls) == 2 * len(dataset.records)
+
+
+def test_new_fp_matching_consumes_b0_fp_only_once(dataset, perfect_predictions, tmp_path):
+    fp = {"image_id": 1, "category_id": 0, "bbox": [5., 5., 15., 15.], "score": 0.6}
+    summary = extract_new_fp_samples(dataset, perfect_predictions + [fp],
+                                     perfect_predictions + [fp, dict(fp)], tmp_path)
+    assert summary["new_b1_fps_count"] == 1
+
+
+def test_new_fp_rejects_foreign_image_ids(dataset, tmp_path):
+    fp = {"image_id": 999, "category_id": 0, "bbox": [5., 5., 15., 15.], "score": 0.6}
+    with pytest.raises(ValueError, match="unknown image_id"):
+        extract_new_fp_samples(dataset, [], [fp], tmp_path)
+
+
+def test_prediction_sidecar_mismatch_is_rejected(dataset, perfect_predictions, tmp_path):
+    from pipeline.diagnostics import load_diagnostic_predictions
+
+    predictions_path = tmp_path / "predictions.json"
+    predictions_path.write_text(json.dumps(perfect_predictions))
+    (tmp_path / "metrics.json").write_text(json.dumps({"protocol": {
+        "dataset_fingerprint": dataset.fingerprint(), "split": "val", "imgsz": 640}}))
+    assert load_diagnostic_predictions(predictions_path, dataset, imgsz=640) == perfect_predictions
+    with pytest.raises(ValueError, match="imgsz"):
+        load_diagnostic_predictions(predictions_path, dataset, imgsz=320)
+    (tmp_path / "ground_truth.json").write_text(json.dumps({"images": []}))
+    with pytest.raises(ValueError, match="GT sidecar"):
+        load_diagnostic_predictions(predictions_path, dataset)
+
+
+def test_dense_logger_replays_native_loss_assignments(dataset, tmp_path):
+    import torch
+    from ultralytics import YOLO
+    from pipeline.diagnostics import extract_dense_assignment, letterbox_image_and_boxes, load_loss_and_model
+
+    yolo = YOLO("yolov8n-p2.yaml")
+    yolo.model.names = dict(enumerate(dataset.names))
+    weights = tmp_path / "native.pt"
+    torch.save({"model": yolo.model}, weights)
+    _, model, loss, device = load_loss_and_model(weights, "cpu")
+    record = dataset.records[0]
+    image = cv2.imread(str(record["path"]))
+    canvas, boxes = letterbox_image_and_boxes(image, record["boxes"], 64)
+    tensor = torch.from_numpy(canvas[:, :, ::-1].transpose(2, 0, 1).copy()).float()[None] / 255
+    boxes_tensor = torch.tensor(boxes)
+    batch = {"batch_idx": torch.zeros(len(boxes)), "cls": boxes_tensor[:, :1], "bboxes": boxes_tensor[:, 1:]}
+    captured = []
+    original = loss.assigner.forward
+
+    def capture(*args, **kwargs):
+        result = original(*args, **kwargs)
+        captured.append(tuple(value.detach().clone() for value in result))
+        return result
+
+    loss.assigner.forward = capture
+    with torch.no_grad():
+        loss(model(tensor), batch)
+    extract_dense_assignment(model, loss, device, image, record["boxes"], imgsz=64)
+    native, logged = captured
+    assert torch.equal(native[3], logged[3])
+    assert torch.equal(native[4][native[3]], logged[4][logged[3]])
+    assert torch.allclose(native[2], logged[2])
+
+
+def test_identity_control_rejects_inconsistent_forward(dataset, tmp_path, monkeypatch):
+    import pipeline.diagnostics as diagnostics
+
+    monkeypatch.setattr(diagnostics, "load_loss_and_model", lambda *a, **kw: (None, None, None, None))
+    calls = []
+
+    def inconsistent(*args, **kwargs):
+        calls.append(1)
+        return {"gt_assignments": [], "num_anchors": len(calls)}
+
+    monkeypatch.setattr(diagnostics, "extract_dense_assignment", inconsistent)
+    with pytest.raises(RuntimeError, match="Independent A=B"):
+        run_ab_assignment_diagnostic(dataset, "unused.pt", tmp_path, presets=("identity",))

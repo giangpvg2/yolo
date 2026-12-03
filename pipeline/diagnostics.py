@@ -2,6 +2,8 @@
 
 from collections import Counter, defaultdict
 import csv
+import hashlib
+import json
 import math
 from pathlib import Path
 import random
@@ -25,6 +27,27 @@ DEGRADATION_PRESETS = {
     "combined_moderate": {"blur_ksize": 5, "blur_sigma": 1.3, "contrast_alpha": 0.68,
                           "brightness_beta": 14.0, "bgr_scale": (1.10, 1.06, 0.68)},
 }
+
+
+def prediction_digest(predictions):
+    return hashlib.sha256(json.dumps(predictions, sort_keys=True).encode()).hexdigest()
+
+
+def load_diagnostic_predictions(path, dataset, imgsz=None):
+    """Reject mismatched evaluation sidecars when loading saved COCO predictions."""
+    path = Path(path)
+    truth_path, metrics_path = path.parent / "ground_truth.json", path.parent / "metrics.json"
+    if truth_path.is_file() and json.loads(truth_path.read_text(encoding="utf-8")) != dataset.coco():
+        raise ValueError(f"Prediction GT sidecar does not match dataset: {truth_path}")
+    if metrics_path.is_file():
+        protocol = json.loads(metrics_path.read_text(encoding="utf-8"))["protocol"]
+        if protocol["dataset_fingerprint"] != dataset.fingerprint() or protocol["split"] != dataset.split:
+            raise ValueError(f"Prediction protocol does not match dataset: {metrics_path}")
+        if imgsz is not None and protocol.get("imgsz") != imgsz:
+            raise ValueError("Prediction imgsz differs from feature extraction imgsz")
+    predictions = json.loads(path.read_text(encoding="utf-8"))
+    validate_predictions(predictions, dataset.coco())
+    return predictions
 
 
 def apply_degradation(image_bgr, preset_name):
@@ -125,15 +148,18 @@ def load_loss_and_model(weights, device=None):
     from ultralytics import YOLO
     from ultralytics.utils.loss import v8DetectionLoss
 
+    if not Path(weights).is_file():
+        raise FileNotFoundError("Checkpoint not found; automatic downloads are disabled")
     yolo = YOLO(str(weights))
     model = yolo.model
     target_device = torch.device(
         f"cuda:{device}" if device is not None and str(device).isdigit() else (device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     )
-    model = model.to(target_device).eval()
+    model = model.to(target_device).float().eval()
     if not hasattr(model, "args") or not hasattr(model.args, "box"):
         from types import SimpleNamespace
-        model.args = SimpleNamespace(box=7.5, cls=0.5, dfl=1.5)
+        values = model.args if isinstance(getattr(model, "args", None), dict) else {}
+        model.args = SimpleNamespace(**{"box": 7.5, "cls": 0.5, "dfl": 1.5, **values})
     loss_fn = v8DetectionLoss(model)
     return yolo, model, loss_fn, target_device
 
@@ -192,6 +218,11 @@ def extract_dense_assignment(model, loss_fn, device, image_bgr, boxes, imgsz=640
             gt_bboxes,
             mask_gt,
         )
+        points = anchor_points * stride_tensor
+        inside = ((points[None, :, :] > gt_bboxes[0, :, None, :2] + 1e-9).all(-1)
+                  & (points[None, :, :] < gt_bboxes[0, :, None, 2:] - 1e-9).all(-1))
+        geometric_counts = inside.sum(1).cpu().tolist()
+        contested_counts = (inside & (inside.sum(0) > 1)).sum(1).cpu().tolist()
 
     fg_indices = torch.nonzero(fg_mask[0].bool(), as_tuple=False).squeeze(1)
     fg_list = fg_indices.cpu().tolist()
@@ -199,7 +230,9 @@ def extract_dense_assignment(model, loss_fn, device, image_bgr, boxes, imgsz=640
     fg_probs_list = cls_probs[fg_indices].cpu().tolist()
     fg_boxes_list = pred_bboxes_px[fg_indices].cpu().tolist()
 
-    per_gt = [{"positives": {}, "cls_scores": [], "ious": []} for _ in norm_boxes]
+    per_gt = [{"positives": {}, "cls_scores": [], "ious": [],
+               "geometric_candidates": geometric_counts[index], "contested_candidates": contested_counts[index]}
+              for index in range(len(norm_boxes))]
     for anchor_i, g_idx_raw, probs_row, pred_box in zip(fg_list, gt_idx_list, fg_probs_list, fg_boxes_list):
         g_idx = int(g_idx_raw)
         cls_id = int(norm_boxes[g_idx][0])
@@ -237,6 +270,8 @@ def summarize_gt_pair(gt_a, gt_b):
         "mean_score_b": float(np.mean(gt_b["cls_scores"])) if gt_b["cls_scores"] else None,
         "mean_iou_a": float(np.mean(gt_a["ious"])) if gt_a["ious"] else None,
         "mean_iou_b": float(np.mean(gt_b["ious"])) if gt_b["ious"] else None,
+        "geometric_candidates": gt_a.get("geometric_candidates"),
+        "contested_candidates": gt_a.get("contested_candidates"),
     }
 
 
@@ -279,6 +314,8 @@ def run_ab_assignment_diagnostic(
 ):
     """Measure dense TaskAlignedAssigner stability between raw view A and degraded view B."""
     output_dir = Path(output_dir)
+    if imgsz <= 0 or imgsz % 32:
+        raise ValueError("imgsz must be positive and divisible by 32")
     if max_images is not None and max_images <= 0:
         raise ValueError("max_images must be positive")
     if not presets or any(preset not in DEGRADATION_PRESETS for preset in presets):
@@ -290,6 +327,8 @@ def run_ab_assignment_diagnostic(
         records = rng.sample(records, max_images)
 
     _, model, loss_fn, target_device = load_loss_and_model(weights, device=device)
+    if model is not None and [model.names[i] for i in range(len(model.names))] != dataset.names:
+        raise ValueError("Checkpoint class names/order differ from data YAML")
 
     all_rows = []
     rows_by_preset = {preset: [] for preset in presets}
@@ -343,6 +382,8 @@ def run_ab_assignment_diagnostic(
                 for k in ("tiny_16", "small_32", "medium_96", "large_96")
                 if by_resized[k]
             },
+            "by_class": {name: _aggregate_pair_rows([r for r in preset_rows if r["class_name"] == name])
+                         for name in dataset.names},
         }
 
     csv_path = output_dir / "ab_gt_assignments.csv"
@@ -363,6 +404,9 @@ def run_ab_assignment_diagnostic(
         "identity_control": "independent forward; exact assignment and score comparison",
         "presets": summary_by_preset,
     }
+    if Path(weights).is_file():
+        from pipeline.spectral_diagnostics import provenance
+        report.update(provenance(weights))
     write_json(output_dir / "ab_assignment_summary.json", report)
     return report
 
@@ -409,7 +453,7 @@ def extract_new_fp_samples(
 
     new_fps = []
     all_b1_fps = 0
-    for idx, pred in enumerate(preds_b1):
+    for idx, pred in sorted(enumerate(preds_b1), key=lambda item: -item[1]["score"]):
         if pred["score"] < confidence or idx in matched_b1:
             continue
         all_b1_fps += 1
@@ -464,6 +508,8 @@ def extract_new_fp_samples(
         for ann in gt_by_img[item["image_id"]]:
             gx, gy, gw, gh = [int(round(v)) for v in ann["bbox"]]
             cv2.rectangle(vis, (gx, gy), (gx + gw, gy + gh), (0, 220, 0), 2)
+            cv2.putText(vis, dataset.names[ann["category_id"]], (max(0, gx), max(12, gy)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 220, 0), 1)
         px, py, pw, ph = item["bbox"]
         x1, y1, x2, y2 = int(round(px)), int(round(py)), int(round(px + pw)), int(round(py + ph))
         cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 0, 255), 2)
@@ -486,7 +532,7 @@ def extract_new_fp_samples(
 
     if sampled:
         csv_fields = [
-            "review_image", "file_name", "class_name", "score", "pred_area",
+            "prediction_index", "image_id", "category_id", "review_image", "file_name", "class_name", "score", "pred_area",
             "pred_coco_small", "clutter", "severity", "bbox", "manual_verdict",
         ]
         with (output_dir / "fp_review_sample.csv").open("w", newline="", encoding="utf-8") as handle:
@@ -496,6 +542,8 @@ def extract_new_fp_samples(
 
     summary = {
         "dataset_fingerprint": dataset.fingerprint(),
+        "predictions_b0_sha256": prediction_digest(preds_b0),
+        "predictions_b1_sha256": prediction_digest(preds_b1),
         "split": dataset.split,
         "confidence": confidence,
         "match_iou": match_iou,
@@ -510,4 +558,5 @@ def extract_new_fp_samples(
         "sampled_by_clutter": dict(Counter(item["clutter"] for item in sampled)),
     }
     write_json(output_dir / "new_fp_summary.json", summary)
+    write_json(output_dir / "new_fp_candidates.json", new_fps)
     return summary

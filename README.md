@@ -4,6 +4,10 @@ Pipeline nghiên cứu phát hiện vật thể nhỏ dưới nước. Bản hi�
 chuẩn hóa train/eval và audit dữ liệu; chưa triển khai wavelet, M1–M4 hoặc
 assignment hai view. Xem [thiết kế và protocol](docs/pipeline.md).
 
+Chẩn đoán Gate D3: [hướng dẫn H-A/H-F](docs/d3-diagnostics.md) và
+[`colab_d3_diagnostics.ipynb`](colab_d3_diagnostics.ipynb). Có A/B assignment,
+review FP mới, probe P3 + phổ P2 trên ảnh giữ riêng và can thiệp Haar có identity control.
+
 ## Cài đặt
 
 Python 3.11 trở lên. Tạo môi trường riêng, chọn một backend PyTorch rồi cài
