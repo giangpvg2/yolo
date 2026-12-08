@@ -19,6 +19,11 @@ BASELINES = {
     "B0-Enhanced": ("yolov8n.yaml", "data_urpc_clahe.yaml"),
     "B1-Raw": ("yolov8n-p2.yaml", "data_urpc_raw.yaml"),
 }
+EXPERIMENTS = {
+    "B2-Transfer": ("configs/models/yolov8n-b2-transfer.yaml", "data_urpc_raw.yaml"),
+    "B3-Gated": ("configs/models/yolov8n-b3-gated.yaml", "data_urpc_raw.yaml"),
+    "B3-CapMatched": ("configs/models/yolov8n-b3-capmatched.yaml", "data_urpc_raw.yaml"),
+}
 PROJECT_ROOT = Path(__file__).resolve().parent
 CODE_SNAPSHOT_FILES = [
     "train.py",
@@ -26,6 +31,7 @@ CODE_SNAPSHOT_FILES = [
     "dataset_audit.py",
     "pipeline/data.py",
     "pipeline/evaluation.py",
+    "pipeline/modules.py",
     "configs/train.yaml",
 ]
 
@@ -187,6 +193,7 @@ def evaluate_best(model, device, dataset=None, telemetry=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", choices=BASELINES)
+    parser.add_argument("--experiment", choices=EXPERIMENTS)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--data", type=Path)
     parser.add_argument("--seed", type=int)
@@ -201,7 +208,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Print recipe without training or requiring data")
     args = parser.parse_args()
     if args.resume:
-        if args.dry_run or any(value is not None for value in [args.baseline, args.config, args.project,
+        if args.dry_run or any(value is not None for value in [args.baseline, args.experiment, args.config, args.project,
                 args.data, args.seed, args.epochs, args.batch, args.imgsz, args.name]):
             parser.error("resume uses saved settings; do not combine it with recipe overrides or dry-run")
         if not args.resume.is_file():
@@ -209,6 +216,8 @@ def main():
         check_runtime(parser, args.skip_eval, args.device)
         validate_resume_checkpoint(parser, args.resume)
         from ultralytics import YOLO
+        from pipeline.modules import register_custom_modules
+        register_custom_modules()
         model = YOLO(str(args.resume))
         inferred_save_dir = args.resume.resolve().parent.parent
         telemetry = collect_gpu_and_time(
@@ -219,7 +228,9 @@ def main():
         if not args.skip_eval:
             evaluate_best(model, args.device, telemetry=telemetry)
         return
-    args.baseline = args.baseline or "B1-Raw"
+    if args.baseline and args.experiment:
+        parser.error("Choose either --baseline or --experiment, not both")
+    run_variant = args.experiment or args.baseline or "B1-Raw"
     args.project = args.project or PROJECT_ROOT / "runs/detect"
     recipe = read_yaml(args.config or PROJECT_ROOT / "configs/train.yaml")
     for key in ["seed", "epochs", "batch", "imgsz"]:
@@ -231,14 +242,18 @@ def main():
         parser.error("epochs/batch must be positive and seed nonnegative")
     if recipe["imgsz"] < 32 or recipe["imgsz"] % 32:
         parser.error("imgsz must be a positive multiple of 32")
-    model_yaml, data_yaml = BASELINES[args.baseline]
+    if args.experiment:
+        rel_model_yaml, data_yaml = EXPERIMENTS[args.experiment]
+        model_yaml = str(PROJECT_ROOT / rel_model_yaml)
+    else:
+        model_yaml, data_yaml = BASELINES[run_variant]
     data_path = args.data or PROJECT_ROOT / "configs" / data_yaml
     data_config, root, names = dataset_config(data_path)
-    run_name = args.name or f"{args.baseline}_s{recipe['seed']}_{recipe['imgsz']}"
+    run_name = args.name or f"{run_variant}_s{recipe['seed']}_{recipe['imgsz']}"
     if Path(run_name).name != run_name or run_name in {".", ".."}:
         parser.error("name must be a single directory name")
     run_dir = args.project / run_name
-    summary = {"baseline": args.baseline, "model": model_yaml, "recipe": recipe,
+    summary = {"baseline": run_variant, "model": model_yaml, "recipe": recipe,
                "classes": names, "dataset_present": root.is_dir(), "environment": environment(),
                **code_provenance()}
     if args.dry_run:
@@ -261,6 +276,8 @@ def main():
                     "train_fingerprint": training.fingerprint(), "val_fingerprint": validation.fingerprint()})
     write_json(run_dir / "experiment.json", summary)
     from ultralytics import YOLO
+    from pipeline.modules import register_custom_modules
+    register_custom_modules()
     model = YOLO(model_yaml)
     telemetry = collect_gpu_and_time(
         lambda: model.train(**recipe, data=str((run_dir / "data.runtime.yaml").resolve()),

@@ -269,9 +269,11 @@ def evaluate(dataset, predictions, output, confidence=0.25, match_iou=0.5, group
 
 def predict(dataset, weights, imgsz=640, device=None, nms_iou=0.7, max_det=300):
     from ultralytics import YOLO
+    from pipeline.modules import register_custom_modules
 
     if not Path(weights).is_file():
         raise FileNotFoundError("Checkpoint not found; automatic downloads are disabled")
+    register_custom_modules()
     model = YOLO(str(weights))
     if [model.names[index] for index in range(len(model.names))] != dataset.names:
         raise ValueError("Checkpoint class names/order differ from data YAML")
